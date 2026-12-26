@@ -3,7 +3,7 @@
 #   ۱) boursyar-android-…-src.zip در ریشهٔ مخزن (همان‌طور فشرده، بازش نکنید)
 #   ۲) همین فایل در مسیر .github/workflows/android.yml
 # نتیجه: فایل APK در بخش Releases مخزن (و در Artifacts همین اجرا).
-name: Boursyar APK
+name: .github/workflows/Boursyar APK
 
 on:
   push:
