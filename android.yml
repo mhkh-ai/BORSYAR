@@ -1,0 +1,150 @@
+# بورس‌یار — ساخت APK از بستهٔ سورس.
+# در مخزن فقط دو فایل لازم است:
+#   ۱) boursyar-android-…-src.zip در ریشهٔ مخزن (همان‌طور فشرده، بازش نکنید)
+#   ۲) همین فایل در مسیر .github/workflows/android.yml
+# نتیجه: فایل APK در بخش Releases مخزن (و در Artifacts همین اجرا).
+name: Boursyar APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # فقط برای گذاشتن APK در Releases
+
+env:
+  RUST_VERSION: '1.100.1'
+  NDK_VERSION: '26.3.11579264'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: ۱) بازکردن بستهٔ سورس
+        run: |
+          shopt -s nullglob
+          found=()
+          for z in *.zip; do
+            if unzip -Z1 "$z" 2>/dev/null | grep -qE '^[^/]+/core/Cargo\.toml$'; then found+=("$z"); fi
+          done
+          if [ "${#found[@]}" -eq 0 ]; then
+            echo "::error::فایل boursyar-android-…-src.zip در ریشهٔ مخزن پیدا نشد. آن را آپلود کنید و دوباره Run workflow بزنید."
+            exit 1
+          fi
+          zip="$(printf '%s\n' "${found[@]}" | sort -V | tail -n 1)"
+          echo "بستهٔ سورس: $zip"
+          mkdir "$RUNNER_TEMP/src"
+          unzip -q "$zip" -d "$RUNNER_TEMP/src"
+          cd "$RUNNER_TEMP"/src/*/
+          sha256sum --quiet -c SHA256SUMS || echo "::warning::بعضی فایل‌های بسته با SHA256SUMS یکی نیستند"
+          rm -rf android/app/src/main/assets/web
+          cp -a . "$GITHUB_WORKSPACE/"
+          cd "$GITHUB_WORKSPACE"
+          chmod +x android/jvmtest/*.sh
+          version="$(sed -n 's/.*versionName = "\([0-9.]*\)".*/\1/p' android/app/build.gradle.kts)"
+          echo "نسخه: $version"
+          echo "APP_VERSION=$version" >> "$GITHUB_ENV"
+          echo "BOURSYAR_WEB=$GITHUB_WORKSPACE/shared-web" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: ''
+
+      - name: ۲) ابزارهای اندروید و Rust
+        run: |
+          yes | sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;$NDK_VERSION" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: ۳) ساخت هستهٔ Rust برای سه معماری گوشی
+        working-directory: core
+        env:
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: -C link-arg=-Wl,-z,max-page-size=16384
+          CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS: -C link-arg=-Wl,-z,max-page-size=16384
+        run: cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 --platform 26 -o ../android/app/src/main/jniLibs build --release --locked --no-default-features --features android
+
+      - name: ۴) قراردادن رابط برنامه در APK
+        run: python3 -I tools/sync_assets.py --web "$BOURSYAR_WEB" --own web --out android/app/src/main/assets/web --clean
+
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.9'
+
+      - name: ۵) کلید امضا (اختیاری؛ بدون آن APK آزمایشی ساخته می‌شود)
+        env:
+          KEYSTORE_B64: ${{ secrets.BOURSYAR_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.BOURSYAR_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.BOURSYAR_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.BOURSYAR_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/boursyar.keystore"
+            {
+              echo "BOURSYAR_KEYSTORE=$RUNNER_TEMP/boursyar.keystore"
+              echo "BOURSYAR_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+              echo "BOURSYAR_KEY_ALIAS=$KEY_ALIAS"
+              echo "BOURSYAR_KEY_PASSWORD=$KEY_PASSWORD"
+              echo "GRADLE_TASK=assembleRelease"
+              echo "APK_KIND=release"
+            } >> "$GITHUB_ENV"
+          else
+            { echo "GRADLE_TASK=assembleDebug"; echo "APK_KIND=debug"; } >> "$GITHUB_ENV"
+          fi
+
+      - name: ۶) ساخت APK
+        run: gradle -p android "$GRADLE_TASK" --no-daemon --console=plain
+
+      - name: ۷) بازبینی و نام‌گذاری APK
+        run: |
+          apk="$(find android/app/build/outputs/apk -name '*.apk' | head -n 1)"
+          echo "APK: $apk"
+          unzip -Z1 "$apk" | grep -qx 'assets/web/dashboard.html'
+          [ "$(unzip -Z1 "$apk" | grep -c '/libboursyar_core\.so$')" -eq 3 ]
+          mkdir -p out
+          cp "$apk" "out/boursyar-$APP_VERSION-$APK_KIND.apk"
+          (cd out && sha256sum ./*.apk > SHA256SUMS && cat SHA256SUMS)
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: boursyar-apk
+          path: out/*
+          if-no-files-found: error
+
+      - name: ۸) گذاشتن APK در Releases
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "apk-$APP_VERSION-$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" out/*.apk out/SHA256SUMS \
+            --target "$GITHUB_SHA" --title "بورس‌یار $APP_VERSION" --notes "فایل APK ($APK_KIND)، ساخت شمارهٔ $GITHUB_RUN_NUMBER"
+          echo "APK آماده است: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases" >> "$GITHUB_STEP_SUMMARY"
+
+      # از اینجا به بعد فقط آزمون است؛ APK پیش از این ساخته و ذخیره شده و خطای آزمون جلوی آن را نمی‌گیرد.
+      - name: آزمون هستهٔ Rust
+        continue-on-error: true
+        working-directory: core
+        run: |
+          cargo fetch --locked
+          cargo test --locked
+          cargo test --locked --no-default-features --features android
+
+      - name: آزمون رابط وب
+        continue-on-error: true
+        run: node tests/unit_android_web.js
+
+      - name: آزمون منطق جاوا
+        continue-on-error: true
+        run: android/jvmtest/run_jvmtests.sh
