@@ -1,0 +1,124 @@
+# بورس‌یار Android — builds the APK on GitHub (the one thing that cannot be done where the Android SDK is not reachable).
+#   1. checks everything that can be checked without a phone (Rust tests, JVM tests of the Java logic, web unit tests, compile of the Android-only classes),
+#   2. builds the Rust core for arm64-v8a / armeabi-v7a / x86_64 with the real NDK (cargo-ndk),
+#   3. stages the web UI into the APK's assets and runs «gradle assembleDebug» (or «assembleRelease», signed, when the four secrets below exist).
+# Secrets for a signed release APK (all four, or none): BOURSYAR_KEYSTORE_B64 (the keystore file, base64), BOURSYAR_KEYSTORE_PASSWORD, BOURSYAR_KEY_ALIAS, BOURSYAR_KEY_PASSWORD.
+# Without them the APK is the debug build (signed with a debug key: fine for trying the app, not for giving it to others).
+name: Android APK
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BOURSYAR_WEB: ${{ github.workspace }}/shared-web
+  CARGO_TERM_COLOR: always
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+
+      - name: Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Android NDK and cargo-ndk
+        run: |
+          sdkmanager "ndk;26.3.11579264"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked
+
+      - name: Rust tests (this machine)
+        working-directory: core
+        run: |
+          cargo fetch --locked
+          cargo test --locked
+          cargo test --locked --no-default-features --features android
+
+      - name: Web unit tests (guide layer, settings, allow-lists, manifest ↔ Java)
+        run: node tests/unit_android_web.js
+
+      - name: JVM tests of the Java logic (J1–J6)
+        run: android/jvmtest/run_jvmtests.sh
+
+      - name: Rust core for the three ABIs (real NDK)
+        working-directory: core
+        run: cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 --platform 26 -o ../android/app/src/main/jniLibs build --release --locked --no-default-features --features android
+
+      - name: Stage the web UI into the APK's assets
+        run: python3 -I tools/sync_assets.py --web "$BOURSYAR_WEB" --own web --out android/app/src/main/assets/web --clean
+
+      - name: Release key (optional)
+        env:
+          KEYSTORE_B64: ${{ secrets.BOURSYAR_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.BOURSYAR_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.BOURSYAR_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.BOURSYAR_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/boursyar.keystore"
+            {
+              echo "BOURSYAR_KEYSTORE=$RUNNER_TEMP/boursyar.keystore"
+              echo "BOURSYAR_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+              echo "BOURSYAR_KEY_ALIAS=$KEY_ALIAS"
+              echo "BOURSYAR_KEY_PASSWORD=$KEY_PASSWORD"
+              echo "GRADLE_TASK=assembleRelease"
+            } >> "$GITHUB_ENV"
+          else
+            echo "GRADLE_TASK=assembleDebug" >> "$GITHUB_ENV"
+          fi
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build the APK
+        run: gradle -p android "$GRADLE_TASK" --no-daemon --console=plain
+
+      - name: Compile check of the Android-only classes (the platform jar AGP installed)
+        run: ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar" android/jvmtest/compile_droid.sh
+
+      - name: Look inside the APK
+        run: |
+          apk=$(ls android/app/build/outputs/apk/*/*.apk | head -1)
+          echo "APK: $apk"
+          unzip -l "$apk" | grep -E 'AndroidManifest.xml|classes.dex|assets/web/dashboard.html|libboursyar_core.so'
+          test "$(unzip -l "$apk" | grep -c 'libboursyar_core.so')" = 3
+          unzip -l "$apk" | grep -q 'assets/web/dashboard.html'
+
+      - name: Checksums
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/*/*.apk out/
+          cd out && sha256sum ./*.apk | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: boursyar-android-apk
+          path: out/*
+          if-no-files-found: error
